@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import math
 import random
 import time
 import tkinter as tk
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
 WINDOW_WIDTH = 1360
 WINDOW_HEIGHT = 760
@@ -152,6 +154,14 @@ PLAYER_WEAPONS = {
         "trail_variant": "rifle",
         "is_shotgun": True,
     },
+}
+
+SAVE_FILE = Path(__file__).with_name("sentinel_route_progress.json")
+TARGET_MODES = ("first", "strong", "last")
+TARGET_MODE_LABELS = {
+    "first": "First",
+    "strong": "Strong",
+    "last": "Last",
 }
 
 
@@ -309,7 +319,12 @@ class Projectile:
     slow_duration: float = 0.0
     poison_dps: float = 0.0
     poison_duration: float = 0.0
+    burn_dps: float = 0.0
+    burn_duration: float = 0.0
+    pierce: int = 0
+    ignore_armor: bool = False
     age: float = 0.0
+    hit_targets: set[int] = field(default_factory=set)
 
     def update(self, dt: float) -> bool:
         self.age += dt
@@ -346,6 +361,8 @@ class Tower:
     level: int = 1
     cooldown_left: float = 0.0
     barrel_angle: float = 0.0
+    target_mode: str = "first"
+    beam_charge: float = 0.0
 
     def update(self, dt: float) -> None:
         self.cooldown_left = max(0.0, self.cooldown_left - dt)
@@ -368,6 +385,15 @@ class Enemy:
     hit_flash: float = 0.0
     poison_dps: float = 0.0
     poison_timer: float = 0.0
+    burn_dps: float = 0.0
+    burn_timer: float = 0.0
+    armor: float = 0.0
+    shield: float = 0.0
+    dodge_chance: float = 0.0
+    spawn_on_death: int = 0
+    spawn_kind: str = ""
+    boss_last_spawn_hp: float = 0.0
+    enemy_id: int = 0
 
     def progress_value(self) -> float:
         next_index = min(self.path_index, len(PATH_POINTS) - 1)
@@ -382,6 +408,10 @@ class Enemy:
         self.poison_dps = max(self.poison_dps, dps)
         self.poison_timer = max(self.poison_timer, duration)
 
+    def apply_burn(self, dps: float, duration: float) -> None:
+        self.burn_dps = max(self.burn_dps, dps)
+        self.burn_timer = max(self.burn_timer, duration)
+
     def update(self, dt: float) -> bool:
         self.hit_flash = max(0.0, self.hit_flash - dt)
         if self.slow_timer > 0:
@@ -393,6 +423,11 @@ class Enemy:
             self.hp -= self.poison_dps * dt
             if self.poison_timer == 0:
                 self.poison_dps = 0.0
+        if self.burn_timer > 0:
+            self.burn_timer = max(0.0, self.burn_timer - dt)
+            self.hp -= self.burn_dps * dt
+            if self.burn_timer == 0:
+                self.burn_dps = 0.0
 
         if self.path_index >= len(PATH_POINTS):
             return True
@@ -424,6 +459,9 @@ class TowerDefenseGame:
         self.root.title("Sentinel Route TD")
         self.root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
         self.root.resizable(False, False)
+        self.root.attributes("-fullscreen", True)
+        self.root.bind("<Escape>", lambda e: self.root.attributes("-fullscreen", False))
+        self.root.bind("<F11>", lambda e: self.root.attributes("-fullscreen", not self.root.attributes("-fullscreen")))
         self.root.configure(bg="#0b1320")
 
         self.canvas = tk.Canvas(
@@ -448,6 +486,9 @@ class TowerDefenseGame:
         self.notice_var = tk.StringVar()
         self.buttons: dict[str, tk.Button] = {}
         self.scene_time = 0.0
+        self.best_score = 0
+        self.best_wave = 0
+        self.load_progress()
 
         backdrop_rng = random.Random(14)
         self.backdrop_nodes = [
@@ -485,6 +526,9 @@ class TowerDefenseGame:
         self.weapon_swap_timer = 0.0
         self.wave_banner_timer = 0.0
         self.wave_banner_text = ""
+        self.paused = False
+        self.wave_leaks = 0
+        self.wave_bonus_paid = False
         self.player_upgrades = {
             "damage": 1,
             "cadence": 1,
@@ -512,11 +556,14 @@ class TowerDefenseGame:
         self.occupied_pads: set[int] = set()
 
         self.screen_shake_time = 0.0
+        self.screen_shake_duration = 0.0
         self.screen_shake_amp = 0.0
         self.orbital_strike_cooldown = 0.0
         self.orbital_strike_active = False
         self.orbital_strike_pos = (0.0, 0.0)
         self.orbital_strike_timer = 0.0
+        self.next_enemy_id = 1
+        self.spawned_enemy_buffer: list[Enemy] | None = None
 
         self.build_ui()
         self.bind_inputs()
@@ -646,6 +693,28 @@ class TowerDefenseGame:
             font=("Segoe UI", 9, "bold"),
             pady=6,
         ).pack(fill=tk.X, pady=(6, 0))
+        tk.Button(
+            action_frame,
+            text="Target Mode (T)",
+            command=self.cycle_selected_tower_target_mode,
+            bg="#2d6070",
+            fg="#eef7ff",
+            activebackground="#3f7f94",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9, "bold"),
+            pady=6,
+        ).pack(fill=tk.X, pady=(6, 0))
+        tk.Button(
+            action_frame,
+            text="Sell Selected (X)",
+            command=self.sell_selected_tower,
+            bg="#734436",
+            fg="#fff3ef",
+            activebackground="#935746",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9, "bold"),
+            pady=6,
+        ).pack(fill=tk.X, pady=(6, 0))
 
         tk.Label(
             self.panel,
@@ -698,6 +767,7 @@ class TowerDefenseGame:
         utility_buttons = [
             ("Cancel", self.cancel_build_mode, "#2d3f5f"),
             ("Early Wave", self.send_wave_early, "#3f5f2d"),
+            ("Pause", self.toggle_pause, "#2f5a67"),
             ("Restart", self.restart_game, "#6e2c3a"),
         ]
         for label, command, bg in utility_buttons:
@@ -713,7 +783,7 @@ class TowerDefenseGame:
                 pady=6,
             ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
 
-        hotkeys = "Hotkeys: 1 rifle | 2 venom | 3 shotgun | U upg | M merge | J/K/L/O/I ops | E orbital strike"
+        hotkeys = "Hotkeys: 1/2/3 weapons | U/M/T/X tower ops | J/K/L/O/I operator | E orbital | P pause"
         tk.Label(
             self.panel,
             text=hotkeys,
@@ -736,6 +806,32 @@ class TowerDefenseGame:
             wraplength=PANEL_WIDTH - 32,
         )
         notice.pack(fill=tk.X, padx=16, pady=(8, 0))
+
+    def load_progress(self) -> None:
+        try:
+            progress = json.loads(SAVE_FILE.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            progress = {}
+        self.best_score = int(progress.get("best_score", 0))
+        self.best_wave = int(progress.get("best_wave", 0))
+
+    def save_progress(self) -> None:
+        data = {"best_score": self.best_score, "best_wave": self.best_wave}
+        try:
+            SAVE_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def sync_best_run(self) -> None:
+        changed = False
+        if self.score > self.best_score:
+            self.best_score = self.score
+            changed = True
+        if self.wave > self.best_wave:
+            self.best_wave = self.wave
+            changed = True
+        if changed:
+            self.save_progress()
 
     def add_tower_button(self, kind: str) -> None:
         data = TOWER_TYPES[kind]
@@ -777,6 +873,9 @@ class TowerDefenseGame:
         self.canvas.focus_set()
 
     def select_tower(self, kind: str) -> None:
+        if self.paused:
+            self.notice_var.set("Resume the simulation before building.")
+            return
         self.selected_tower = kind
         self.selected_cell_index = None
         self.notice_var.set(f"Selected {TOWER_TYPES[kind]['label']}. Click a glowing grid cell.")
@@ -805,9 +904,30 @@ class TowerDefenseGame:
         base["size"] = 9 + level_bonus * 1.1
         if "slow_duration" in base:
             base["slow_duration"] = base["slow_duration"] + 0.25 * level_bonus
+            base["slow_factor"] = max(0.26, float(base["slow_factor"]) - 0.06 * level_bonus)
         if "splash_radius" in base:
             base["splash_radius"] = base["splash_radius"] + 8 * level_bonus
+        if tower.kind == "blaster":
+            base["burst_count"] = 1 + (1 if tower.level >= 3 else 0)
+            base["crit_chance"] = 0.08 + level_bonus * 0.04
+        elif tower.kind == "sniper":
+            base["pierce"] = max(0, tower.level - 1)
+        elif tower.kind == "rocket":
+            base["burn_dps"] = 8 + level_bonus * 5
+            base["burn_duration"] = 1.2 + level_bonus * 0.35
+        elif tower.kind == "tesla":
+            base["chain_count"] = int(base.get("chain_count", 3)) + level_bonus
+        elif tower.kind == "laser":
+            base["ramp_rate"] = 0.32 + level_bonus * 0.08
+            base["burn_dps"] = 3 + level_bonus * 2
+            base["burn_duration"] = 0.9 + level_bonus * 0.15
         return base
+
+    def get_tower_sell_value(self, tower: Tower) -> int:
+        invested = TOWER_TYPES[tower.kind]["cost"]
+        for level in range(1, tower.level):
+            invested += int(TOWER_TYPES[tower.kind]["cost"] * (0.78 + 0.44 * level))
+        return max(20, int(invested * 0.68))
 
     def get_player_speed(self) -> float:
         return self.player_base_speed + (self.player_upgrades["mobility"] - 1) * 26
@@ -835,6 +955,9 @@ class TowerDefenseGame:
         return data
 
     def upgrade_selected_tower(self) -> None:
+        if self.paused:
+            self.notice_var.set("Resume the simulation to modify platforms.")
+            return
         tower = self.get_tower_by_cell(self.selected_cell_index)
         if tower is None:
             self.notice_var.set("Select a built platform first.")
@@ -858,6 +981,9 @@ class TowerDefenseGame:
         self.update_ui()
 
     def merge_selected_tower(self) -> None:
+        if self.paused:
+            self.notice_var.set("Resume the simulation to modify platforms.")
+            return
         tower = self.get_tower_by_cell(self.selected_cell_index)
         if tower is None:
             self.notice_var.set("Select a platform to merge.")
@@ -896,7 +1022,43 @@ class TowerDefenseGame:
         self.notice_var.set(f"Merged into {TOWER_TYPES[tower.kind]['label']} level {tower.level}.")
         self.update_ui()
 
+    def cycle_selected_tower_target_mode(self) -> None:
+        if self.paused:
+            self.notice_var.set("Resume the simulation to modify platforms.")
+            return
+        tower = self.get_tower_by_cell(self.selected_cell_index)
+        if tower is None:
+            self.notice_var.set("Select a platform to change its target mode.")
+            return
+        mode_index = TARGET_MODES.index(tower.target_mode)
+        tower.target_mode = TARGET_MODES[(mode_index + 1) % len(TARGET_MODES)]
+        self.notice_var.set(
+            f"{TOWER_TYPES[tower.kind]['label']} target mode: {TARGET_MODE_LABELS[tower.target_mode]}."
+        )
+        self.update_ui()
+
+    def sell_selected_tower(self) -> None:
+        if self.paused:
+            self.notice_var.set("Resume the simulation to modify platforms.")
+            return
+        tower = self.get_tower_by_cell(self.selected_cell_index)
+        if tower is None:
+            self.notice_var.set("Select a built platform first.")
+            return
+        refund = self.get_tower_sell_value(tower)
+        self.gold += refund
+        self.spawn_burst(tower.x, tower.y, "#ffd8a8", count=14, speed=120)
+        self.spawn_shockwave(tower.x, tower.y, "#ffd8a8", radius=10, growth=120, life=0.3, width=3)
+        self.towers.remove(tower)
+        self.occupied_pads.discard(tower.cell_index)
+        self.selected_cell_index = None
+        self.notice_var.set(f"Platform recycled for ${refund}.")
+        self.update_ui()
+
     def upgrade_player(self, stat: str) -> None:
+        if self.paused:
+            self.notice_var.set("Resume the simulation to upgrade the operator.")
+            return
         labels = {
             "damage": "Firepower",
             "cadence": "Cadence",
@@ -923,6 +1085,9 @@ class TowerDefenseGame:
         self.update_ui()
 
     def fuse_operator(self) -> None:
+        if self.paused:
+            self.notice_var.set("Resume the simulation to run operator fusion.")
+            return
         fusion_tracks = ["damage", "cadence", "mobility"] if self.current_weapon == "rifle" else ["damage", "toxin",
                                                                                                   "mobility"]
         if all(self.player_upgrades[track] >= 5 for track in fusion_tracks):
@@ -946,12 +1111,18 @@ class TowerDefenseGame:
         self.update_ui()
 
     def send_wave_early(self) -> None:
+        if self.paused:
+            self.notice_var.set("Resume the simulation first.")
+            return
         if self.pending_spawns == 0 and not self.game_over:
             self.wave_break = 0.0
             self.notice_var.set("Wave timer skipped.")
             self.update_ui()
 
     def switch_weapon(self, weapon_kind: str) -> None:
+        if self.paused:
+            self.notice_var.set("Resume the simulation before switching weapons.")
+            return
         if weapon_kind not in PLAYER_WEAPONS or self.current_weapon == weapon_kind:
             return
 
@@ -961,6 +1132,14 @@ class TowerDefenseGame:
         self.notice_var.set(f"{weapon['label']} online. {weapon['role']}.")
         self.spawn_shockwave(self.player_x, self.player_y, weapon["accent"], radius=12, growth=180, life=0.45, width=4)
         self.spawn_burst(self.player_x, self.player_y, weapon["accent"], count=12, speed=110)
+        self.update_ui()
+
+    def toggle_pause(self) -> None:
+        if self.game_over:
+            return
+        self.paused = not self.paused
+        self.notice_var.set("Simulation paused." if self.paused else "Simulation resumed.")
+        self.last_frame_time = time.perf_counter()
         self.update_ui()
 
     def restart_game(self) -> None:
@@ -976,6 +1155,9 @@ class TowerDefenseGame:
         self.weapon_swap_timer = 0.0
         self.wave_banner_timer = 0.0
         self.wave_banner_text = ""
+        self.paused = False
+        self.wave_leaks = 0
+        self.wave_bonus_paid = False
         self.player_upgrades = {
             "damage": 1,
             "cadence": 1,
@@ -1000,10 +1182,13 @@ class TowerDefenseGame:
         self.lightning_chains.clear()
         self.occupied_pads.clear()
         self.screen_shake_time = 0.0
+        self.screen_shake_duration = 0.0
         self.screen_shake_amp = 0.0
         self.orbital_strike_cooldown = 0.0
         self.orbital_strike_active = False
         self.orbital_strike_timer = 0.0
+        self.next_enemy_id = 1
+        self.spawned_enemy_buffer = None
         self.notice_var.set("New run started.")
         self.start_next_wave(initial=True)
         self.update_ui()
@@ -1013,7 +1198,13 @@ class TowerDefenseGame:
         self.keys_held.add(key)
         if key == "r" and self.game_over:
             self.restart_game()
-        elif key == "1":
+            return
+        if key == "p":
+            self.toggle_pause()
+            return
+        if self.paused:
+            return
+        if key == "1":
             self.switch_weapon("rifle")
         elif key == "2":
             self.switch_weapon("venom")
@@ -1025,6 +1216,10 @@ class TowerDefenseGame:
             self.upgrade_selected_tower()
         elif key == "m":
             self.merge_selected_tower()
+        elif key == "t":
+            self.cycle_selected_tower_target_mode()
+        elif key == "x":
+            self.sell_selected_tower()
         elif key == "j":
             self.upgrade_player("damage")
         elif key == "k":
@@ -1047,7 +1242,7 @@ class TowerDefenseGame:
 
     def on_left_click(self, event: tk.Event) -> None:
         self.mouse_pos = (event.x, event.y)
-        if self.game_over:
+        if self.game_over or self.paused:
             return
         if self.selected_tower:
             self.try_place_tower(event.x, event.y)
@@ -1067,6 +1262,8 @@ class TowerDefenseGame:
         self.mouse_down = False
 
     def on_right_click(self, _event: tk.Event) -> None:
+        if self.paused:
+            return
         if self.selected_tower is not None:
             self.cancel_build_mode()
         else:
@@ -1074,6 +1271,9 @@ class TowerDefenseGame:
             self.update_ui()
 
     def try_place_tower(self, x: float, y: float) -> bool:
+        if self.paused:
+            self.notice_var.set("Resume the simulation before deploying platforms.")
+            return False
         pad_index = self.find_build_pad(x, y)
         if pad_index is None:
             self.notice_var.set("Build mode active. Click a highlighted grid cell near the road.")
@@ -1115,10 +1315,13 @@ class TowerDefenseGame:
         self.pending_spawns = 6 + self.wave * 2
         self.spawn_delay = max(0.34, 0.9 - self.wave * 0.035)
         self.wave_break = 1.8 if initial else 0.0
+        self.wave_leaks = 0
+        self.wave_bonus_paid = False
         self.wave_banner_timer = 2.2
         self.wave_banner_text = f"WAVE {self.wave} // CONTAINMENT BREACH"
         self.spawn_shockwave(PATH_POINTS[0][0], PATH_POINTS[0][1], "#76ffd2", radius=10, growth=210, life=0.65, width=4)
         self.notice_var.set(f"Wave {self.wave} incoming.")
+        self.sync_best_run()
         self.update_ui()
 
     def spawn_enemy(self) -> None:
@@ -1128,6 +1331,10 @@ class TowerDefenseGame:
         # Boss spawn every 10 waves
         if self.wave % 10 == 0 and self.wave_spawned == 1:
             variant = "boss"
+        elif self.wave >= 8 and self.wave_spawned % 8 == 0:
+            variant = "splitter"
+        elif self.wave >= 6 and self.wave_spawned % 6 == 0:
+            variant = "warden"
         elif self.wave >= 7 and self.wave_spawned % 7 == 0:
             variant = "ghost"
         elif self.wave >= 5 and self.wave_spawned % 5 == 0:
@@ -1137,6 +1344,11 @@ class TowerDefenseGame:
 
         wave_hp = 24 + self.wave * 7
         wave_speed = 78 + self.wave * 2.5
+        armor = 0.0
+        shield = 0.0
+        dodge_chance = 0.0
+        spawn_on_death = 0
+        spawn_kind = ""
         if variant == "swift":
             hp = wave_hp * 0.68
             speed = wave_speed * 1.45
@@ -1149,18 +1361,38 @@ class TowerDefenseGame:
             reward = 20
             radius = 16
             color = "#ff8e5d"
+            armor = 2.8 + self.wave * 0.08
         elif variant == "ghost":
             hp = wave_hp * 0.85
             speed = wave_speed * 1.2
             reward = 18
             radius = 12
             color = "#b0c8ff"
+            dodge_chance = 0.3
+        elif variant == "warden":
+            hp = wave_hp * 1.45
+            speed = wave_speed * 0.93
+            reward = 22
+            radius = 15
+            color = "#7ba0ff"
+            armor = 1.8 + self.wave * 0.05
+            shield = wave_hp * 0.9
+        elif variant == "splitter":
+            hp = wave_hp * 1.15
+            speed = wave_speed * 1.02
+            reward = 17
+            radius = 14
+            color = "#ffcf66"
+            spawn_on_death = 2 + (1 if self.wave >= 12 else 0)
+            spawn_kind = "swarm"
         elif variant == "boss":
             hp = wave_hp * 8.0
             speed = wave_speed * 0.55
             reward = 120
             radius = 28
             color = "#ff3366"
+            armor = 3.8 + self.wave * 0.08
+            shield = wave_hp * 1.7
         else:
             hp = wave_hp
             speed = wave_speed
@@ -1169,11 +1401,28 @@ class TowerDefenseGame:
             color = "#f7d66b"
 
         spawn_x, spawn_y = PATH_POINTS[0]
-        enemy = Enemy(spawn_x, spawn_y, hp, hp, speed, reward, radius, color, variant)
+        enemy = Enemy(
+            spawn_x,
+            spawn_y,
+            hp,
+            hp,
+            speed,
+            reward,
+            radius,
+            color,
+            variant,
+            armor=armor,
+            shield=shield,
+            dodge_chance=dodge_chance,
+            spawn_on_death=spawn_on_death,
+            spawn_kind=spawn_kind,
+            enemy_id=self.next_enemy_id,
+        )
+        self.next_enemy_id += 1
         if variant == "boss":
             enemy.boss_last_spawn_hp = hp
             self.trigger_screen_shake(10.0, 0.6)
-            self.wave_banner_text = f"⚠ BOSS WAVE {self.wave} — CRITICAL THREAT ⚠"
+            self.wave_banner_text = f"BOSS WAVE {self.wave} // CRITICAL THREAT"
             self.wave_banner_timer = 3.5
         self.enemies.append(enemy)
         self.spawn_burst(spawn_x, spawn_y, blend_color(color, "#b9fff0", 0.4), count=6, speed=75)
@@ -1267,6 +1516,11 @@ class TowerDefenseGame:
         for tower in self.towers:
             tower.update(dt)
             target = self.find_tower_target(tower)
+            if tower.kind == "laser":
+                if target is not None:
+                    tower.beam_charge = min(1.75, tower.beam_charge + dt * 0.9)
+                else:
+                    tower.beam_charge = max(0.0, tower.beam_charge - dt * 1.4)
             if target is not None:
                 tower.barrel_angle = math.atan2(target.y - tower.y, target.x - tower.x)
             if target is None:
@@ -1274,63 +1528,93 @@ class TowerDefenseGame:
 
             data = self.get_tower_stats(tower)
             if tower.kind == "laser":
-                # Continuous melting
-                target.hp -= data["damage"] * dt
+                ramp_multiplier = 1.0 + tower.beam_charge * float(data["ramp_rate"])
+                damage = float(data["damage"]) * ramp_multiplier * dt
+                self.apply_damage(
+                    target,
+                    damage,
+                    str(data["bullet_color"]),
+                    source=tower.kind,
+                    ignore_armor=True,
+                    burn_dps=float(data["burn_dps"]),
+                    burn_duration=float(data["burn_duration"]),
+                    show_text=False,
+                )
                 if random.random() < 0.15:
-                    self.trigger_damage_text(target.x, target.y - 12, int(data["damage"] * 4), data["bullet_color"])
+                    self.trigger_damage_text(
+                        target.x,
+                        target.y - 12,
+                        int(float(data["damage"]) * ramp_multiplier * 4),
+                        str(data["bullet_color"]),
+                    )
                 if random.random() < 0.2:
-                    self.spawn_burst(target.x, target.y, data["accent"], count=1, speed=50)
+                    self.spawn_burst(target.x, target.y, str(data["accent"]), count=1, speed=50)
                 self.lightning_chains.append(
-                    LightningChain([(tower.x, tower.y), (target.x, target.y)], data["bullet_color"], life=0.08,
+                    LightningChain([(tower.x, tower.y), (target.x, target.y)], str(data["bullet_color"]), life=0.08,
                                    max_life=0.08))
-                if target.hp <= 0:
-                    self.destroy_enemy(target)
                 continue
 
             if tower.cooldown_left > 0:
                 continue
 
             if tower.kind == "tesla":
-                hits = self.chain_lightning(target, data.get("chain_count", 3), int(data["range"]))
+                hits = self.chain_lightning(target, int(data.get("chain_count", 3)), int(data["range"]))
                 if hits:
-                    points = [(tower.x, tower.y)] + [(enemy.x, enemy.y) for enemy in hits]
-                    self.lightning_chains.append(LightningChain(points, data["bullet_color"], life=0.25, max_life=0.25))
-                    current_damage = data["damage"]
+                    points = [(tower.x, tower.y)] + [(enemy.x, enemy.y) for enemy in hits if enemy in self.enemies]
+                    self.lightning_chains.append(
+                        LightningChain(points, str(data["bullet_color"]), life=0.25, max_life=0.25)
+                    )
+                    current_damage = float(data["damage"])
                     for hit_enemy in hits:
-                        hit_enemy.hp -= current_damage
-                        self.trigger_damage_text(hit_enemy.x, hit_enemy.y - 12, int(current_damage),
-                                                 data["bullet_color"])
-                        self.spawn_burst(hit_enemy.x, hit_enemy.y, data["accent"], count=3, speed=60)
+                        self.apply_damage(
+                            hit_enemy,
+                            current_damage,
+                            str(data["bullet_color"]),
+                            source=tower.kind,
+                            ignore_armor=True,
+                        )
+                        self.spawn_burst(hit_enemy.x, hit_enemy.y, str(data["accent"]), count=3, speed=60)
                         current_damage *= 0.65
-                        if hit_enemy.hp <= 0:
-                            self.destroy_enemy(hit_enemy)
-                tower.cooldown_left = data["cooldown"]
-                self.spawn_burst(tower.x, tower.y, data["accent"], count=4, speed=85)
+                tower.cooldown_left = float(data["cooldown"])
+                self.spawn_burst(tower.x, tower.y, str(data["accent"]), count=4, speed=85)
                 continue
 
             dx = target.x - tower.x
             dy = target.y - tower.y
-            nx, ny = normalize(dx, dy)
             projectile_radius = 7 if tower.kind == "rocket" else 5 if tower.kind == "sniper" else 4
-            self.projectiles.append(
-                Projectile(
-                    tower.x,
-                    tower.y,
-                    nx * data["bullet_speed"],
-                    ny * data["bullet_speed"],
-                    damage=data["damage"],
-                    radius=projectile_radius,
-                    color=data["bullet_color"],
-                    source=tower.kind,
-                    life=1.7 if tower.kind == "rocket" else 1.4,
-                    trail_variant=data.get("trail_variant", tower.kind),
-                    splash_radius=data.get("splash_radius", 0.0),
-                    slow_factor=data.get("slow_factor", 1.0),
-                    slow_duration=data.get("slow_duration", 0.0),
+            base_angle = math.atan2(dy, dx)
+            shot_angles = [base_angle]
+            if tower.kind == "blaster" and int(data.get("burst_count", 1)) > 1:
+                shot_angles = [base_angle - 0.06, base_angle + 0.06]
+            for shot_angle in shot_angles:
+                damage = float(data["damage"])
+                if tower.kind == "blaster" and random.random() < float(data.get("crit_chance", 0.0)):
+                    damage *= 1.75
+                shot_nx = math.cos(shot_angle)
+                shot_ny = math.sin(shot_angle)
+                self.projectiles.append(
+                    Projectile(
+                        tower.x,
+                        tower.y,
+                        shot_nx * float(data["bullet_speed"]),
+                        shot_ny * float(data["bullet_speed"]),
+                        damage=damage,
+                        radius=projectile_radius,
+                        color=str(data["bullet_color"]),
+                        source=tower.kind,
+                        life=1.7 if tower.kind == "rocket" else 1.4,
+                        trail_variant=str(data.get("trail_variant", tower.kind)),
+                        splash_radius=float(data.get("splash_radius", 0.0)),
+                        slow_factor=float(data.get("slow_factor", 1.0)),
+                        slow_duration=float(data.get("slow_duration", 0.0)),
+                        burn_dps=float(data.get("burn_dps", 0.0)),
+                        burn_duration=float(data.get("burn_duration", 0.0)),
+                        pierce=int(data.get("pierce", 0)),
+                        ignore_armor=tower.kind == "sniper",
+                    )
                 )
-            )
-            tower.cooldown_left = data["cooldown"]
-            self.spawn_burst(tower.x, tower.y, data["accent"], count=4, speed=85)
+            tower.cooldown_left = float(data["cooldown"])
+            self.spawn_burst(tower.x, tower.y, str(data["accent"]), count=4, speed=85)
 
     def chain_lightning(self, initial_target: Enemy, max_chains: int, radius: int) -> list[Enemy]:
         result = [initial_target]
@@ -1347,6 +1631,9 @@ class TowerDefenseGame:
         return result
 
     def trigger_orbital_strike(self) -> None:
+        if self.paused:
+            self.notice_var.set("Resume the simulation before calling an orbital strike.")
+            return
         if self.orbital_strike_cooldown > 0 or self.game_over:
             self.notice_var.set(f"Orbital Strike on cooldown ({self.orbital_strike_cooldown:.1f}s)")
             return
@@ -1366,6 +1653,57 @@ class TowerDefenseGame:
     def trigger_screen_shake(self, amp: float, duration: float) -> None:
         self.screen_shake_amp = max(self.screen_shake_amp, amp)
         self.screen_shake_time = max(self.screen_shake_time, duration)
+        self.screen_shake_duration = max(self.screen_shake_duration, duration)
+
+    def apply_damage(
+            self,
+            enemy: Enemy,
+            amount: float,
+            color: str,
+            source: str,
+            *,
+            slow_factor: float = 1.0,
+            slow_duration: float = 0.0,
+            poison_dps: float = 0.0,
+            poison_duration: float = 0.0,
+            burn_dps: float = 0.0,
+            burn_duration: float = 0.0,
+            ignore_armor: bool = False,
+            show_text: bool = True,
+    ) -> bool:
+        if enemy not in self.enemies or amount <= 0:
+            return False
+
+        enemy.hit_flash = 0.12
+        remaining = amount
+        if enemy.shield > 0:
+            absorbed = min(enemy.shield, remaining)
+            enemy.shield -= absorbed
+            remaining -= absorbed
+            if absorbed > 0 and show_text and random.random() < 0.35:
+                self.trigger_damage_text(enemy.x, enemy.y - 20, "SHIELD", "#9fc7ff")
+
+        dealt = remaining
+        if remaining > 0 and not ignore_armor:
+            dealt = max(0.6, remaining - enemy.armor)
+        if dealt > 0:
+            enemy.hp -= dealt
+            if show_text:
+                self.trigger_damage_text(enemy.x, enemy.y - 12, int(dealt), color)
+        elif show_text:
+            self.trigger_damage_text(enemy.x, enemy.y - 12, "BLOCK", "#d7e6ff")
+
+        if slow_duration > 0:
+            enemy.apply_slow(slow_factor, slow_duration)
+        if poison_duration > 0:
+            enemy.apply_poison(poison_dps, poison_duration)
+        if burn_duration > 0:
+            enemy.apply_burn(burn_dps, burn_duration)
+
+        if enemy.hp <= 0:
+            self.destroy_enemy(enemy, source=source)
+            return True
+        return False
 
     def find_tower_target(self, tower: Tower) -> Enemy | None:
         tower_range = int(self.get_tower_stats(tower)["range"])
@@ -1373,14 +1711,19 @@ class TowerDefenseGame:
                       distance((tower.x, tower.y), (enemy.x, enemy.y)) <= tower_range]
         if not candidates:
             return None
+        if tower.target_mode == "strong":
+            return max(candidates, key=lambda enemy: enemy.hp + enemy.shield + enemy.armor * 10.0)
+        if tower.target_mode == "last":
+            return min(candidates, key=lambda enemy: enemy.progress_value())
         return max(candidates, key=lambda enemy: enemy.progress_value())
 
     def update_enemies(self, dt: float) -> None:
         survivors: list[Enemy] = []
         new_minions: list[Enemy] = []
-        for enemy in self.enemies:
+        self.spawned_enemy_buffer = []
+        for enemy in list(self.enemies):
             reached_goal = enemy.update(dt)
-            if hasattr(enemy, "boss_last_spawn_hp"):
+            if enemy.boss_last_spawn_hp > 0:
                 hp_lost = enemy.boss_last_spawn_hp - enemy.hp
                 if hp_lost >= enemy.max_hp * 0.25 and enemy.hp > 0:
                     enemy.boss_last_spawn_hp = enemy.hp
@@ -1391,24 +1734,43 @@ class TowerDefenseGame:
                         minion_x = enemy.x + math.cos(minion_angle) * 30
                         minion_y = enemy.y + math.sin(minion_angle) * 30
                         new_minions.append(
-                            Enemy(minion_x, minion_y, enemy.max_hp * 0.05, enemy.max_hp * 0.05, enemy.speed * 1.8, 5, 9,
-                                  "#ff88aa", "swift", enemy.path_index))
+                            Enemy(
+                                minion_x,
+                                minion_y,
+                                enemy.max_hp * 0.05,
+                                enemy.max_hp * 0.05,
+                                enemy.speed * 1.8,
+                                5,
+                                9,
+                                "#ff88aa",
+                                "swift",
+                                enemy.path_index,
+                                enemy_id=self.next_enemy_id,
+                            )
+                        )
+                        self.next_enemy_id += 1
             if enemy.poison_timer > 0 and random.random() < dt * 11:
                 poison_color = blend_color(enemy.color, "#7dff8c", 0.55)
                 self.spawn_burst(enemy.x, enemy.y, poison_color, count=2, speed=35)
+            if enemy.burn_timer > 0 and random.random() < dt * 14:
+                ember = blend_color(enemy.color, "#ffbb55", 0.72)
+                self.spawn_burst(enemy.x, enemy.y, ember, count=2, speed=30)
             if reached_goal:
                 self.base_hp -= 1
+                self.wave_leaks += 1
                 self.spawn_burst(enemy.x, enemy.y, "#ff6b6b", count=14, speed=120)
                 self.spawn_shockwave(enemy.x, enemy.y, "#ff8c8c", radius=8, growth=120, life=0.35, width=3)
                 if self.base_hp <= 0:
                     self.game_over = True
+                    self.sync_best_run()
                     self.notice_var.set("Base destroyed. Press R or click Restart.")
                 continue
             if enemy.hp <= 0:
-                self.destroy_enemy(enemy)
+                self.destroy_enemy(enemy, source="status")
                 continue
             survivors.append(enemy)
-        self.enemies = survivors + new_minions
+        self.enemies = survivors + new_minions + self.spawned_enemy_buffer
+        self.spawned_enemy_buffer = None
 
     def update_projectiles(self, dt: float) -> None:
         active: list[Projectile] = []
@@ -1428,13 +1790,20 @@ class TowerDefenseGame:
                     if distance((projectile.x, projectile.y), (enemy.x, enemy.y)) <= projectile.splash_radius
                 ]
             for target in affected_targets:
-                target.hp -= projectile.damage
-                target.hit_flash = 0.12
-                if projectile.slow_duration > 0:
-                    target.apply_slow(projectile.slow_factor, projectile.slow_duration)
-                if projectile.poison_duration > 0:
-                    target.apply_poison(projectile.poison_dps, projectile.poison_duration)
-                self.trigger_damage_text(target.x, target.y - 12, int(projectile.damage), projectile.color)
+                projectile.hit_targets.add(target.enemy_id)
+                self.apply_damage(
+                    target,
+                    projectile.damage,
+                    projectile.color,
+                    source=projectile.source,
+                    slow_factor=projectile.slow_factor,
+                    slow_duration=projectile.slow_duration,
+                    poison_dps=projectile.poison_dps,
+                    poison_duration=projectile.poison_duration,
+                    burn_dps=projectile.burn_dps,
+                    burn_duration=projectile.burn_duration,
+                    ignore_armor=projectile.ignore_armor,
+                )
             self.spawn_burst(projectile.x, projectile.y, projectile.color, count=5, speed=70)
             self.spawn_shockwave(
                 projectile.x,
@@ -1445,26 +1814,39 @@ class TowerDefenseGame:
                 life=0.33 if projectile.poison_duration > 0 or projectile.splash_radius > 0 else 0.22,
                 width=3,
             )
-            for target in affected_targets[:]:
-                if target.hp <= 0:
-                    self.destroy_enemy(target)
+            if projectile.pierce > 0 and projectile.splash_radius == 0:
+                projectile.pierce -= 1
+                projectile.x += projectile.vx * dt * 1.4
+                projectile.y += projectile.vy * dt * 1.4
+                active.append(projectile)
         self.projectiles = active
 
     def find_projectile_hit(self, projectile: Projectile) -> Enemy | None:
         for enemy in self.enemies:
+            if enemy.enemy_id in projectile.hit_targets:
+                continue
             if distance((projectile.x, projectile.y), (enemy.x, enemy.y)) <= projectile.radius + enemy.radius:
-                if enemy.kind == "ghost" and projectile.splash_radius == 0 and random.random() < 0.3:
+                if enemy.dodge_chance > 0 and projectile.splash_radius == 0 and random.random() < enemy.dodge_chance:
                     self.trigger_damage_text(enemy.x, enemy.y - 12, "DODGE", "#a8d8ff")
+                    projectile.hit_targets.add(enemy.enemy_id)
                     continue
                 return enemy
         return None
 
-    def destroy_enemy(self, target: Enemy) -> None:
-        if target in self.enemies:
-            self.enemies.remove(target)
+    def destroy_enemy(self, target: Enemy, source: str = "tower") -> None:
+        if target not in self.enemies:
+            return
+        self.enemies.remove(target)
         self.gold += target.reward
         self.score += target.reward * 3
+        if source == "player":
+            bonus = 2 if target.kind in ("brute", "warden", "boss") else 1
+            self.gold += bonus
+            self.trigger_damage_text(target.x, target.y - 24, f"+${bonus}", "#ffe180")
+        self.sync_best_run()
         burst_color = blend_color(target.color, "#7dff8c", 0.45) if target.poison_timer > 0 else target.color
+        if target.spawn_on_death > 0 and target.spawn_kind and not self.game_over:
+            self.spawn_split_enemies(target)
         if target.kind == "boss":
             self.trigger_screen_shake(14.0, 0.7)
             self.spawn_burst(target.x, target.y, burst_color, count=40, speed=280)
@@ -1472,6 +1854,42 @@ class TowerDefenseGame:
         else:
             self.spawn_burst(target.x, target.y, burst_color, count=16, speed=170)
         self.spawn_shockwave(target.x, target.y, burst_color, radius=10, growth=180, life=0.42, width=4)
+
+    def spawn_split_enemies(self, target: Enemy) -> None:
+        destination = self.spawned_enemy_buffer if self.spawned_enemy_buffer is not None else self.enemies
+        for _ in range(target.spawn_on_death):
+            angle = random.uniform(0, math.tau)
+            spawn_x = target.x + math.cos(angle) * 12
+            spawn_y = target.y + math.sin(angle) * 12
+            if target.spawn_kind == "swift":
+                hp_multiplier = 0.22
+                speed_multiplier = 1.6
+                reward = 4
+                radius = 8
+                color = "#7ff1dc"
+            else:
+                hp_multiplier = 0.18
+                speed_multiplier = 1.45
+                reward = 3
+                radius = 8
+                color = "#ffd987"
+            destination.append(
+                Enemy(
+                    spawn_x,
+                    spawn_y,
+                    max(8.0, target.max_hp * hp_multiplier),
+                    max(8.0, target.max_hp * hp_multiplier),
+                    target.speed * speed_multiplier,
+                    reward,
+                    radius,
+                    color,
+                    target.spawn_kind,
+                    path_index=target.path_index,
+                    enemy_id=self.next_enemy_id,
+                )
+            )
+            self.next_enemy_id += 1
+        self.spawn_burst(target.x, target.y, "#fff0a8", count=10, speed=95)
 
     def update_particles(self, dt: float) -> None:
         self.particles = [particle for particle in self.particles if particle.update(dt)]
@@ -1517,6 +1935,17 @@ class TowerDefenseGame:
                 self.pending_spawns -= 1
                 self.spawn_delay = max(0.34, 0.9 - self.wave * 0.035)
         elif not self.enemies and not self.game_over:
+            if not self.wave_bonus_paid:
+                clear_reward = 18 + self.wave * 5
+                flawless_bonus = 14 + self.wave * 2 if self.wave_leaks == 0 else 0
+                total_reward = clear_reward + flawless_bonus
+                self.gold += total_reward
+                notice = f"Wave {self.wave} cleared. +${total_reward}"
+                if flawless_bonus:
+                    notice += " (flawless bonus)"
+                self.notice_var.set(notice)
+                self.wave_bonus_paid = True
+                self.wave_break = max(self.wave_break, 1.4)
             self.wave_break -= dt
             if self.wave_break <= 0:
                 self.start_next_wave()
@@ -1537,6 +1966,8 @@ class TowerDefenseGame:
 
         if self.game_over:
             self.mode_var.set("Mode: GAME OVER")
+        elif self.paused:
+            self.mode_var.set("Mode: PAUSED")
         elif self.selected_tower:
             data = TOWER_TYPES[self.selected_tower]
             self.mode_var.set(f"Mode: Build {data['label']} (${data['cost']})")
@@ -1560,13 +1991,14 @@ class TowerDefenseGame:
             stats = self.get_tower_stats(tower)
             self.selection_var.set(
                 f"Selected: {stats['label']} L{tower.level}\n"
-                f"Upg ${int(stats['upgrade_cost'])} | Merge ${int(stats['merge_cost'])}"
+                f"Upg ${int(stats['upgrade_cost'])} | Merge ${int(stats['merge_cost'])} | "
+                f"Sell ${self.get_tower_sell_value(tower)} | {TARGET_MODE_LABELS[tower.target_mode]}"
             )
         else:
             self.selection_var.set(
                 f"Operator: D{self.player_upgrades['damage']} C{self.player_upgrades['cadence']} "
                 f"M{self.player_upgrades['mobility']} T{self.player_upgrades['toxin']}\n"
-                f"Speed {int(self.get_player_speed())}"
+                f"Speed {int(self.get_player_speed())} | Best {self.best_score}"
             )
 
         for kind, button in self.buttons.items():
@@ -1582,40 +2014,42 @@ class TowerDefenseGame:
         now = time.perf_counter()
         dt = min(0.03, now - self.last_frame_time)
         self.last_frame_time = now
-        self.scene_time += dt
-        self.weapon_swap_timer = max(0.0, self.weapon_swap_timer - dt)
-        self.wave_banner_timer = max(0.0, self.wave_banner_timer - dt)
-        self.orbital_strike_cooldown = max(0.0, self.orbital_strike_cooldown - dt)
-        if self.screen_shake_time > 0:
-            self.screen_shake_time = max(0.0, self.screen_shake_time - dt)
+        if not self.paused:
+            self.scene_time += dt
+            self.weapon_swap_timer = max(0.0, self.weapon_swap_timer - dt)
+            self.wave_banner_timer = max(0.0, self.wave_banner_timer - dt)
+            self.orbital_strike_cooldown = max(0.0, self.orbital_strike_cooldown - dt)
+            if self.screen_shake_time > 0:
+                self.screen_shake_time = max(0.0, self.screen_shake_time - dt)
+                if self.screen_shake_time == 0:
+                    self.screen_shake_duration = 0.0
+                    self.screen_shake_amp = 0.0
 
-        if self.orbital_strike_active and not self.game_over:
-            self.orbital_strike_timer -= dt
-            if self.orbital_strike_timer <= 0:
-                self.orbital_strike_active = False
-                sx, sy = self.orbital_strike_pos
-                radius = 90
-                self.trigger_screen_shake(15.0, 0.8)
-                self.spawn_burst(sx, sy, "#ffe180", count=55, speed=350)
-                self.spawn_burst(sx, sy, "#ff8844", count=35, speed=200)
-                self.spawn_shockwave(sx, sy, "#fff0a0", radius=20, growth=400, life=0.9, width=7)
-                self.spawn_shockwave(sx, sy, "#ff9955", radius=10, growth=280, life=0.6, width=4)
-                hit_enemies = [e for e in self.enemies if distance((sx, sy), (e.x, e.y)) <= radius]
-                for e in hit_enemies:
-                    dmg = 180 + self.wave * 8
-                    e.hp -= dmg
-                    self.trigger_damage_text(e.x, e.y - 20, dmg, "#ffe080")
-                    if e.hp <= 0:
-                        self.destroy_enemy(e)
+            if self.orbital_strike_active and not self.game_over:
+                self.orbital_strike_timer -= dt
+                if self.orbital_strike_timer <= 0:
+                    self.orbital_strike_active = False
+                    sx, sy = self.orbital_strike_pos
+                    radius = 90
+                    self.trigger_screen_shake(15.0, 0.8)
+                    self.spawn_burst(sx, sy, "#ffe180", count=55, speed=350)
+                    self.spawn_burst(sx, sy, "#ff8844", count=35, speed=200)
+                    self.spawn_shockwave(sx, sy, "#fff0a0", radius=20, growth=400, life=0.9, width=7)
+                    self.spawn_shockwave(sx, sy, "#ff9955", radius=10, growth=280, life=0.6, width=4)
+                    hit_enemies = [e for e in self.enemies if distance((sx, sy), (e.x, e.y)) <= radius]
+                    for e in hit_enemies:
+                        dmg = 180 + self.wave * 8
+                        self.apply_damage(e, dmg, "#ffe080", source="player", ignore_armor=True)
 
-        if not self.game_over:
-            self.update_waves(dt)
-            self.update_player(dt)
-            self.update_towers(dt)
-            self.update_enemies(dt)
-            self.update_projectiles(dt)
-        self.update_particles(dt)
-        self.update_shockwaves(dt)
+            if not self.game_over:
+                self.update_waves(dt)
+                self.update_player(dt)
+                self.update_towers(dt)
+                self.update_enemies(dt)
+                self.update_projectiles(dt)
+        if not self.paused:
+            self.update_particles(dt)
+            self.update_shockwaves(dt)
         self.update_ui()
         self.render()
         self.root.after(FPS_MS, self.game_loop)
@@ -1780,9 +2214,12 @@ class TowerDefenseGame:
         core = blend_color(enemy.color, "#ffffff", 0.2)
         shadow = blend_color("#09111b", enemy.color, 0.12)
         poison_active = enemy.poison_timer > 0
+        burn_active = enemy.burn_timer > 0
         if poison_active:
             outline = blend_color(outline, "#7dff8c", 0.5)
             core = blend_color(core, "#7dff8c", 0.45)
+        if burn_active:
+            outline = blend_color(outline, "#ffb15e", 0.42)
 
         self.canvas.create_oval(
             enemy.x - enemy.radius,
@@ -1802,6 +2239,9 @@ class TowerDefenseGame:
                 orb_x = enemy.x + math.cos(orb_angle) * (enemy.radius + 6)
                 orb_y = enemy.y + math.sin(orb_angle) * (enemy.radius + 6)
                 self.canvas.create_oval(orb_x - 3, orb_y - 3, orb_x + 3, orb_y + 3, fill=toxic_color, outline="")
+        if burn_active:
+            ember_color = blend_color(enemy.color, "#ffb15e", 0.68)
+            self.draw_glow_disc(enemy.x, enemy.y, enemy.radius * 0.48, ember_color, layers=1, spread=3)
 
         if enemy.kind == "swift":
             self.canvas.create_polygon(
@@ -1877,6 +2317,39 @@ class TowerDefenseGame:
             bar_color = blend_color("#ff4455", "#ff9944", 1.0 - hp_ratio)
             self.canvas.create_rectangle(bx, by, bx + bar_w * hp_ratio, by + 8, fill=bar_color, outline="")
             self.canvas.create_text(enemy.x, by - 10, text="BOSS", fill="#ff3355", font=("Segoe UI", 8, "bold"))
+        elif enemy.kind == "warden":
+            self.canvas.create_polygon(
+                *polygon_points(enemy.x, enemy.y, enemy.radius + 2, 6, rotation=heading + math.pi / 6),
+                fill=enemy.color,
+                outline=outline,
+                width=3,
+            )
+            self.draw_soft_ring(enemy.x, enemy.y, enemy.radius + 6, "#a9c7ff", width=2, layers=2, gap=4)
+            self.canvas.create_polygon(
+                enemy.x,
+                enemy.y - enemy.radius * 0.75,
+                enemy.x + enemy.radius * 0.55,
+                enemy.y,
+                enemy.x,
+                enemy.y + enemy.radius * 0.75,
+                enemy.x - enemy.radius * 0.55,
+                enemy.y,
+                fill=core,
+                outline="",
+            )
+        elif enemy.kind == "splitter":
+            spin = self.scene_time * 3.0
+            self.canvas.create_polygon(
+                *polygon_points(enemy.x, enemy.y, enemy.radius + 1, 5, rotation=spin),
+                fill=enemy.color,
+                outline=outline,
+                width=3,
+            )
+            self.canvas.create_polygon(
+                *polygon_points(enemy.x, enemy.y, enemy.radius * 0.48, 5, rotation=-spin * 1.4),
+                fill=core,
+                outline="",
+            )
         else:
             self.canvas.create_oval(
                 enemy.x - enemy.radius,
@@ -1899,7 +2372,7 @@ class TowerDefenseGame:
         if enemy.kind not in ("boss",):
             eye_x = enemy.x + math.cos(heading) * enemy.radius * 0.28
             eye_y = enemy.y + math.sin(heading) * enemy.radius * 0.28
-            eye_color = "#7dff8c" if poison_active else "#ffffff"
+            eye_color = "#ffb05e" if burn_active else "#7dff8c" if poison_active else "#ffffff"
             self.canvas.create_oval(eye_x - 2.5, eye_y - 2.5, eye_x + 2.5, eye_y + 2.5, fill=eye_color, outline="")
 
     def draw_overlay_card(
@@ -1926,7 +2399,7 @@ class TowerDefenseGame:
         # Screen shake offset
         sx = sy = 0.0
         if self.screen_shake_time > 0:
-            fade = self.screen_shake_time / max(self.screen_shake_time, 0.001)
+            fade = self.screen_shake_time / max(self.screen_shake_duration, 0.001)
             sx = random.uniform(-self.screen_shake_amp, self.screen_shake_amp) * fade
             sy = random.uniform(-self.screen_shake_amp, self.screen_shake_amp) * fade
             self.canvas.scan_mark(0, 0)
@@ -1950,43 +2423,15 @@ class TowerDefenseGame:
         self.draw_overlay()
 
     def draw_background(self) -> None:
-        for y in range(0, WINDOW_HEIGHT, 6):
-            ratio = y / WINDOW_HEIGHT
-            color = blend_color("#09111b", "#16324d", ratio)
-            self.canvas.create_rectangle(0, y, PLAYFIELD_WIDTH, y + 6, fill=color, outline="")
+        # Simplified background to remove the massive lag
+        self.canvas.create_rectangle(0, 0, PLAYFIELD_WIDTH, WINDOW_HEIGHT, fill="#0d1826", outline="")
 
-        for x in range(0, PLAYFIELD_WIDTH, 56):
+        for x in range(0, PLAYFIELD_WIDTH, 112):
             self.canvas.create_line(x, 0, x, WINDOW_HEIGHT, fill="#173049")
-        for y in range(0, WINDOW_HEIGHT, 56):
+        for y in range(0, WINDOW_HEIGHT, 112):
             self.canvas.create_line(0, y, PLAYFIELD_WIDTH, y, fill="#173049")
 
-        for index, (node_x, node_y, node_radius, node_color) in enumerate(self.backdrop_nodes):
-            pulse = 0.5 + 0.5 * math.sin(self.scene_time * 0.6 + index * 0.7)
-            glow_radius = node_radius * (0.8 + pulse * 0.35)
-            self.draw_glow_disc(node_x, node_y, glow_radius, node_color, layers=3, spread=6)
-            self.canvas.create_oval(
-                node_x - glow_radius * 0.45,
-                node_y - glow_radius * 0.45,
-                node_x + glow_radius * 0.45,
-                node_y + glow_radius * 0.45,
-                fill=blend_color("#102033", node_color, 0.45),
-                outline="",
-            )
-
-        for block_x, block_width, block_height in self.skyline_blocks:
-            top_y = WINDOW_HEIGHT - block_height
-            self.canvas.create_rectangle(
-                block_x,
-                top_y,
-                block_x + block_width,
-                WINDOW_HEIGHT,
-                fill="#0b1725",
-                outline="#0f2235",
-            )
-            for offset_y in range(top_y + 14, WINDOW_HEIGHT - 18, 18):
-                light = blend_color("#0b1725", "#59bfff", 0.35 if ((offset_y + block_x) // 18) % 3 == 0 else 0.12)
-                self.canvas.create_rectangle(block_x + 8, offset_y, block_x + 13, offset_y + 6, fill=light, outline="")
-
+        # Removed expensive backdrop nodes and skyline drawing which generated thousands of rectangles per frame
         self.canvas.create_rectangle(0, WINDOW_HEIGHT - 78, PLAYFIELD_WIDTH, WINDOW_HEIGHT, fill="#08111c", outline="")
 
     def draw_path(self) -> None:
@@ -2236,6 +2681,17 @@ class TowerDefenseGame:
             top = enemy.y - enemy.radius - 11
             self.canvas.create_rectangle(left, top, right, top + 5, fill="#0f1824", outline="")
             self.canvas.create_rectangle(left, top, left + bar_width * hp_ratio, top + 5, fill="#7dff8c", outline="")
+            if enemy.shield > 0:
+                shield_ratio = clamp(enemy.shield / max(enemy.max_hp, 1.0), 0.0, 1.0)
+                self.canvas.create_rectangle(left, top - 5, right, top - 2, fill="#112239", outline="")
+                self.canvas.create_rectangle(
+                    left,
+                    top - 5,
+                    left + bar_width * shield_ratio,
+                    top - 2,
+                    fill="#8eb7ff",
+                    outline="",
+                )
 
     def draw_shockwaves(self) -> None:
         for wave in self.shockwaves:
@@ -2432,6 +2888,8 @@ class TowerDefenseGame:
         weapon = PLAYER_WEAPONS[self.current_weapon]
         self.draw_overlay_card(444, 16, 210, 68, weapon["accent"], "WEAPON", f"{weapon['slot']} {weapon['label']}",
                                weapon["role"])
+        self.draw_overlay_card(666, 16, 170, 68, "#c7b0ff", "BEST RUN", f"{self.best_score}",
+                               f"best wave {self.best_wave}")
         if self.selected_tower:
             data = TOWER_TYPES[self.selected_tower]
             self.draw_overlay_card(18, 98, 250, 62, data["accent"], "BUILD MODE", data["label"], data["role"])
@@ -2439,7 +2897,10 @@ class TowerDefenseGame:
             tower = self.get_tower_by_cell(self.selected_cell_index)
             if tower is not None:
                 stats = self.get_tower_stats(tower)
-                subtitle = f"range {int(stats['range'])} | damage {stats['damage']}"
+                subtitle = (
+                    f"range {int(stats['range'])} | damage {stats['damage']} | "
+                    f"target {TARGET_MODE_LABELS[tower.target_mode]}"
+                )
                 self.draw_overlay_card(18, 98, 280, 62, TOWER_TYPES[tower.kind]["accent"],
                                        f"{stats['label']} L{tower.level}", "upgrade / merge ready", subtitle)
         if self.weapon_swap_timer > 0:
@@ -2466,6 +2927,23 @@ class TowerDefenseGame:
                 text=self.wave_banner_text,
                 fill="#ecfffa",
                 font=("Segoe UI", 16, "bold"),
+            )
+        if self.paused and not self.game_over:
+            self.canvas.create_rectangle(250, 250, PLAYFIELD_WIDTH - 250, 420, fill="#08111c", outline="#8bd7ff",
+                                         width=4)
+            self.canvas.create_text(
+                PLAYFIELD_WIDTH / 2,
+                304,
+                text="PAUSED",
+                fill="#eef7ff",
+                font=("Segoe UI", 26, "bold"),
+            )
+            self.canvas.create_text(
+                PLAYFIELD_WIDTH / 2,
+                350,
+                text="Press P or use the Pause button to resume",
+                fill="#9fc2e8",
+                font=("Segoe UI", 13),
             )
         if self.game_over:
             self.canvas.create_rectangle(180, 240, PLAYFIELD_WIDTH - 180, 470, fill="#08111c", outline="#ff9d9d",
