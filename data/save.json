@@ -1,0 +1,83 @@
+{
+  "best_score": 389636,
+  "best_wave": 20,
+  "total_kills": 668,
+  "total_runs": 8,
+  "settings": {
+    "screen_shake": true,
+    "particles": true,
+    "sound": false,
+    "performance_mode": true,
+    "show_fps": true,
+    "graphics_quality": "psycho",
+    "bloom": false,
+    "fog": false,
+    "chromatic": true,
+    "support_url": "https://itch.io"
+  },
+  "meta": {
+    "cores": 10,
+    "upgrade_levels": {
+      "start_gold": 5,
+      "base_hp": 4,
+      "operator_dmg": 5,
+      "tower_dmg": 4,
+      "interest": 2,
+      "orbital": 0
+    },
+    "achievements": [
+      "no_leak",
+      "wave_5",
+      "gold_1000",
+      "boss_slayer",
+      "kills_100",
+      "cards_8",
+      "elite_20",
+      "wave_10",
+      "synergy",
+      "wave_15",
+      "tower_10",
+      "kills_500",
+      "first_run",
+      "victory"
+    ],
+    "lifetime_bosses": 4,
+    "lifetime_elites": 106,
+    "lifetime_orbital": 0,
+    "lifetime_airborne": 38
+  },
+  "difficulty": "nightmare",
+  "daily_quests": {
+    "date": "2026-06-30",
+    "quests": [
+      {
+        "key": "gold_collected",
+        "desc": "Collect 300 gold",
+        "target": 300,
+        "reward": 25,
+        "progress": 300
+      },
+      {
+        "key": "boss_kills",
+        "desc": "Kill 2 bosses",
+        "target": 2,
+        "reward": 30,
+        "progress": 2
+      },
+      {
+        "key": "flying_kills",
+        "desc": "Kill 10 flying enemies",
+        "target": 10,
+        "reward": 35,
+        "progress": 10
+      }
+    ],
+    "completed": [
+      "boss_kills",
+      "flying_kills",
+      "gold_collected"
+    ]
+  },
+  "save_version": 2,
+  "game_mode": "normal"
+}
