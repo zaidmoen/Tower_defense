@@ -17,6 +17,14 @@ PATH_WIDTH = 54
 BUILD_CELL_SIZE = 24
 BUILD_CELL_HALF = BUILD_CELL_SIZE / 2
 BUILD_CELL_SNAP = BUILD_CELL_SIZE * 0.78
+BASE_STARTING_HP = 18
+BASE_MAX_HP = 24
+SHIELD_PULSE_COOLDOWN = 24.0
+SHIELD_PULSE_REPAIR = 3
+SHIELD_PULSE_RADIUS = 320
+SHIELD_PULSE_SLOW_FACTOR = 0.36
+SHIELD_PULSE_SLOW_DURATION = 2.75
+SHIELD_PULSE_SHIELD_STRIP_RATIO = 0.16
 
 PATH_POINTS = [
     (70, 110),
@@ -537,7 +545,8 @@ class TowerDefenseGame:
         }
 
         self.gold = 170
-        self.base_hp = 18
+        self.base_max_hp = BASE_MAX_HP
+        self.base_hp = BASE_STARTING_HP
         self.score = 0
         self.wave = 0
         self.pending_spawns = 0
@@ -562,6 +571,8 @@ class TowerDefenseGame:
         self.orbital_strike_active = False
         self.orbital_strike_pos = (0.0, 0.0)
         self.orbital_strike_timer = 0.0
+        self.shield_pulse_cooldown = 0.0
+        self.shield_pulse_flash = 0.0
         self.next_enemy_id = 1
         self.spawned_enemy_buffer: list[Enemy] | None = None
 
@@ -766,6 +777,7 @@ class TowerDefenseGame:
         utility_frame.pack(fill=tk.X, padx=16, pady=(6, 0))
         utility_buttons = [
             ("Cancel", self.cancel_build_mode, "#2d3f5f"),
+            ("Shield", self.trigger_shield_pulse, "#26506f"),
             ("Early Wave", self.send_wave_early, "#3f5f2d"),
             ("Pause", self.toggle_pause, "#2f5a67"),
             ("Restart", self.restart_game, "#6e2c3a"),
@@ -783,7 +795,7 @@ class TowerDefenseGame:
                 pady=6,
             ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
 
-        hotkeys = "Hotkeys: 1/2/3 weapons | U/M/T/X tower ops | J/K/L/O/I operator | E orbital | P pause"
+        hotkeys = "Hotkeys: 1/2/3 weapons | U/M/T/X tower ops | J/K/L/O/I operator | E orbital | Q shield | P pause"
         tk.Label(
             self.panel,
             text=hotkeys,
@@ -1165,7 +1177,8 @@ class TowerDefenseGame:
             "toxin": 1,
         }
         self.gold = 170
-        self.base_hp = 18
+        self.base_max_hp = BASE_MAX_HP
+        self.base_hp = BASE_STARTING_HP
         self.score = 0
         self.wave = 0
         self.pending_spawns = 0
@@ -1187,6 +1200,8 @@ class TowerDefenseGame:
         self.orbital_strike_cooldown = 0.0
         self.orbital_strike_active = False
         self.orbital_strike_timer = 0.0
+        self.shield_pulse_cooldown = 0.0
+        self.shield_pulse_flash = 0.0
         self.next_enemy_id = 1
         self.spawned_enemy_buffer = None
         self.notice_var.set("New run started.")
@@ -1212,6 +1227,8 @@ class TowerDefenseGame:
             self.switch_weapon("shotgun")
         elif key == "e":
             self.trigger_orbital_strike()
+        elif key == "q":
+            self.trigger_shield_pulse()
         elif key == "u":
             self.upgrade_selected_tower()
         elif key == "m":
@@ -1644,6 +1661,53 @@ class TowerDefenseGame:
         self.notice_var.set("Orbital Strike coordinates locked. Impact imminent.")
         self.update_ui()
 
+    def trigger_shield_pulse(self) -> None:
+        if self.paused:
+            self.notice_var.set("Resume the simulation before charging Shield Pulse.")
+            return
+        if self.game_over:
+            return
+        if self.shield_pulse_cooldown > 0:
+            self.notice_var.set(f"Shield Pulse recharging ({self.shield_pulse_cooldown:.1f}s).")
+            return
+
+        core_x, core_y = PATH_POINTS[-1]
+        affected_enemies = [
+            enemy
+            for enemy in self.enemies
+            if distance((core_x, core_y), (enemy.x, enemy.y)) <= SHIELD_PULSE_RADIUS
+        ]
+        repair_amount = min(SHIELD_PULSE_REPAIR, self.base_max_hp - self.base_hp)
+        if repair_amount <= 0 and not affected_enemies:
+            self.notice_var.set("Shield Pulse is ready, but there is nothing near the core to stabilize.")
+            return
+
+        self.base_hp += repair_amount
+        self.shield_pulse_cooldown = SHIELD_PULSE_COOLDOWN
+        self.shield_pulse_flash = 1.35
+        self.trigger_screen_shake(5.0, 0.35)
+        self.spawn_burst(core_x, core_y, "#aee6ff", count=32, speed=210)
+        self.spawn_shockwave(core_x, core_y, "#aee6ff", radius=20, growth=430, life=0.9, width=6)
+        self.spawn_shockwave(core_x, core_y, "#f4fbff", radius=44, growth=250, life=0.65, width=3)
+
+        if repair_amount > 0:
+            self.trigger_damage_text(core_x, core_y - 42, f"+{repair_amount} HP", "#aee6ff")
+
+        for enemy in affected_enemies:
+            enemy.apply_slow(SHIELD_PULSE_SLOW_FACTOR, SHIELD_PULSE_SLOW_DURATION)
+            if enemy.shield > 0:
+                shield_strip = min(enemy.shield, max(6.0, enemy.max_hp * SHIELD_PULSE_SHIELD_STRIP_RATIO))
+                enemy.shield -= shield_strip
+                self.trigger_damage_text(enemy.x, enemy.y - 24, "SHIELD", "#aee6ff")
+            if random.random() < 0.75:
+                self.spawn_burst(enemy.x, enemy.y, "#aee6ff", count=4, speed=75)
+
+        notice = f"Shield Pulse restored {repair_amount} HP"
+        if affected_enemies:
+            notice += f" and slowed {len(affected_enemies)} threats"
+        self.notice_var.set(notice + ".")
+        self.update_ui()
+
     def trigger_damage_text(self, x: float, y: float, amount: int | str, color: str) -> None:
         if isinstance(amount, int) and amount <= 0:
             return
@@ -1952,7 +2016,7 @@ class TowerDefenseGame:
 
     def update_ui(self) -> None:
         self.stats_var.set(
-            f"Base HP : {self.base_hp}\n"
+            f"Base HP : {self.base_hp}/{self.base_max_hp}\n"
             f"Gold    : {self.gold}\n"
             f"Score   : {self.score}\n"
             f"Enemies : {len(self.enemies)}"
@@ -1981,9 +2045,12 @@ class TowerDefenseGame:
             self.mode_var.set("Mode: Combat")
 
         weapon = self.get_player_weapon_stats()
+        orbital_state = "Ready" if self.orbital_strike_cooldown <= 0 else f"{self.orbital_strike_cooldown:0.0f}s"
+        shield_state = "Ready" if self.shield_pulse_cooldown <= 0 else f"{self.shield_pulse_cooldown:0.0f}s"
         self.weapon_var.set(
             f"Weapon: {weapon['slot']} {weapon['label']}\n"
-            f"Dmg {weapon['damage']} | CD {weapon['cooldown']:.2f}"
+            f"Dmg {weapon['damage']} | CD {weapon['cooldown']:.2f}\n"
+            f"E Orbital {orbital_state} | Q Shield {shield_state}"
         )
 
         tower = self.get_tower_by_cell(self.selected_cell_index)
@@ -2019,6 +2086,8 @@ class TowerDefenseGame:
             self.weapon_swap_timer = max(0.0, self.weapon_swap_timer - dt)
             self.wave_banner_timer = max(0.0, self.wave_banner_timer - dt)
             self.orbital_strike_cooldown = max(0.0, self.orbital_strike_cooldown - dt)
+            self.shield_pulse_cooldown = max(0.0, self.shield_pulse_cooldown - dt)
+            self.shield_pulse_flash = max(0.0, self.shield_pulse_flash - dt)
             if self.screen_shake_time > 0:
                 self.screen_shake_time = max(0.0, self.screen_shake_time - dt)
                 if self.screen_shake_time == 0:
@@ -2549,9 +2618,11 @@ class TowerDefenseGame:
     def draw_base(self) -> None:
         base_x, base_y = PATH_POINTS[-1]
         pulse = 0.5 + 0.5 * math.sin(self.scene_time * 2.0)
-        self.draw_glow_disc(base_x, base_y, 24 + pulse * 8, "#8bd7ff", layers=4, spread=6)
+        shield_mix = clamp(self.shield_pulse_flash / 1.35, 0.0, 1.0)
+        shield_color = blend_color("#8bd7ff", "#f7fbff", shield_mix * 0.55)
+        self.draw_glow_disc(base_x, base_y, 24 + pulse * 8 + shield_mix * 12, shield_color, layers=4, spread=6)
         self.canvas.create_rectangle(base_x - 30, base_y - 30, base_x + 30, base_y + 30, fill="#213854",
-                                     outline="#b1dfff", width=3)
+                                     outline=shield_color, width=3)
         self.canvas.create_polygon(
             base_x,
             base_y - 18,
@@ -2561,11 +2632,22 @@ class TowerDefenseGame:
             base_y + 18,
             base_x - 18,
             base_y,
-            fill=blend_color("#213854", "#8bd7ff", 0.55),
+            fill=blend_color("#213854", shield_color, 0.55),
             outline="",
         )
-        self.draw_soft_ring(base_x, base_y, 36 + pulse * 3, "#8bd7ff", width=2, layers=2, gap=7)
-        self.canvas.create_text(base_x, base_y + 48, text=f"BASE {self.base_hp}", fill="#f0f6ff",
+        self.draw_soft_ring(base_x, base_y, 36 + pulse * 3 + shield_mix * 8, shield_color, width=2, layers=2, gap=7)
+        if shield_mix > 0:
+            shield_radius = SHIELD_PULSE_RADIUS * (0.72 + shield_mix * 0.28)
+            self.canvas.create_oval(
+                base_x - shield_radius,
+                base_y - shield_radius,
+                base_x + shield_radius,
+                base_y + shield_radius,
+                outline=blend_color("#102033", shield_color, 0.42),
+                width=2,
+                dash=(10, 12),
+            )
+        self.canvas.create_text(base_x, base_y + 48, text=f"BASE {self.base_hp}/{self.base_max_hp}", fill="#f0f6ff",
                                 font=("Segoe UI", 11, "bold"))
 
     def draw_towers(self) -> None:
@@ -2890,6 +2972,8 @@ class TowerDefenseGame:
                                weapon["role"])
         self.draw_overlay_card(666, 16, 170, 68, "#c7b0ff", "BEST RUN", f"{self.best_score}",
                                f"best wave {self.best_wave}")
+        shield_value = "Q READY" if self.shield_pulse_cooldown <= 0 else f"Q {self.shield_pulse_cooldown:0.0f}s"
+        self.draw_overlay_card(848, 16, 134, 68, "#aee6ff", "SHIELD", shield_value, "repair + slow")
         if self.selected_tower:
             data = TOWER_TYPES[self.selected_tower]
             self.draw_overlay_card(18, 98, 250, 62, data["accent"], "BUILD MODE", data["label"], data["role"])
